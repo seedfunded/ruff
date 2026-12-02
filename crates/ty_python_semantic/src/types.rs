@@ -10134,7 +10134,6 @@ impl<'db> Type<'db> {
 
     /// Returns `true` for types that every specialization leaves unchanged.
     /// Even when we materialize substituted type variables, an existing `Any` stays `Any`.
-    #[inline]
     fn is_specialization_leaf(self) -> bool {
         matches!(
             self,
@@ -10231,7 +10230,6 @@ impl<'db> Type<'db> {
         self.apply_type_mapping_impl(db, type_mapping, tcx, &ApplyTypeMappingVisitor::new(env))
     }
 
-    #[inline]
     fn apply_type_mapping_impl<'a>(
         self,
         db: &'db dyn Db,
