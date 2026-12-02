@@ -7,12 +7,13 @@ use ty_python_core::{
 };
 
 use crate::place::{known_module_symbol, place_from_bindings};
+use crate::types::attribute_write::{DescriptorSetterDomain, descriptor_setter_domain};
 use crate::types::infer::nearest_enclosing_class;
 use crate::types::member::class_member;
 use crate::types::{
     BindingContext, BoundTypeVarInstance, ClassBase, GenericContext, KnownClass, Parameter,
-    Parameters, SelfTypeVarOrigin, Signature, Specialization, StaticClassLiteral, Type, UnionType,
-    binding_type, definition_expression_type,
+    Parameters, PropertyInstanceType, SelfTypeVarOrigin, Signature, Specialization,
+    StaticClassLiteral, Type, UnionType, binding_type, definition_expression_type,
 };
 use crate::{Db, ProgramEnvironment};
 
@@ -236,14 +237,63 @@ pub(in crate::types) fn synthesized_member<'db>(
         return None;
     }
     match name {
-        "id" | "pk" => primary_key_member(db, env, class, specialization, name),
+        "id" => primary_key_field(db, env, class, specialization, name),
+        "pk" => {
+            let field = primary_key_field(db, env, class, specialization, name)?;
+            let instance = Type::instance(
+                db,
+                env,
+                class.apply_optional_specialization(db, specialization),
+            );
+            primary_key_property(db, env, instance, field)
+        }
         _ => display_method(db, env, class, specialization, name)
             .or_else(|| date_navigation_method(db, env, class, specialization, name))
             .or_else(|| foreign_key_id_member(db, env, class, specialization, name)),
     }
 }
 
-/// Synthesize `id` and `pk` attributes for Django models.
+/// Django exposes `Model.pk` as a writable property. Its getter and setter delegate to the
+/// primary key field, which may accept more types than it returns.
+fn primary_key_property<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    instance: Type<'db>,
+    field: Type<'db>,
+) -> Option<Type<'db>> {
+    let read_ty =
+        field.class_variable_read_type(db, env, Some(instance), instance.to_meta_type(db, env))?;
+    let write_ty = match descriptor_setter_domain(db, env, field, instance) {
+        DescriptorSetterDomain::Known(ty) => ty,
+        DescriptorSetterDomain::Missing => read_ty,
+        DescriptorSetterDomain::Deferred => Type::unknown(),
+    };
+    let receiver =
+        Parameter::positional_only(Some(Name::new_static("self"))).with_annotated_type(instance);
+    let getter = Type::single_callable(
+        db,
+        Signature::new(Parameters::standard([receiver.clone()]), read_ty),
+    );
+    let setter = Type::single_callable(
+        db,
+        Signature::new(
+            Parameters::standard([
+                receiver,
+                Parameter::positional_only(Some(Name::new_static("value")))
+                    .with_annotated_type(write_ty),
+            ]),
+            Type::none(db, env),
+        ),
+    );
+    Some(Type::PropertyInstance(PropertyInstanceType::new(
+        db,
+        Some(getter),
+        Some(setter),
+        None,
+    )))
+}
+
+/// Find the field backing a synthesized `id` or `pk` attribute.
 ///
 /// Without an explicit primary key, both `id` and `pk` have type `int`:
 /// ```py
@@ -260,7 +310,7 @@ pub(in crate::types) fn synthesized_member<'db>(
 ///
 /// # Book().id does not exist; Book().pk has type str.
 /// ```
-fn primary_key_member<'db>(
+fn primary_key_field<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     class: StaticClassLiteral<'db>,
