@@ -349,10 +349,11 @@ fn foreign_key_id_type<'db>(
 ) -> Option<Type<'db>> {
     let field_ty = field.ty.apply_optional_specialization(db, specialization);
     let foreign_key = KnownClass::DjangoForeignKey.try_to_class_literal(db, env)?;
-    if !field_ty
-        .nominal_class(db, env)?
-        .is_subtype_of_class_literal(db, foreign_key.into())
-    {
+    let is_foreign_key = |ty: Type<'db>| {
+        ty.nominal_class(db, env)
+            .is_some_and(|class| class.is_subtype_of_class_literal(db, foreign_key.into()))
+    };
+    if !is_foreign_key(field_ty) {
         return None;
     }
 
@@ -367,11 +368,22 @@ fn foreign_key_id_type<'db>(
         .ignore_possibly_undefined()?
         .to_instance_approximation(db, env)?
         .filter_union(db, env, |ty| !ty.is_none(db));
-    let target_name = field.metadata.to_field.as_deref().unwrap_or("pk");
-    let id_ty = related_model
-        .member(db, env, target_name)
-        .place
-        .ignore_possibly_undefined()?;
+
+    // When `to_field` names another relation, its `<field>_id` attribute holds the stored
+    // value. Inspect the field before descriptor binding turns it into a model instance.
+    let to_field = field.metadata.to_field.as_deref();
+    let target = if let Some(name) = to_field
+        && related_model
+            .class_member(db, env, name)
+            .place
+            .ignore_possibly_undefined()
+            .is_some_and(is_foreign_key)
+    {
+        related_model.member(db, env, &format!("{name}_id"))
+    } else {
+        related_model.member(db, env, to_field.unwrap_or("pk"))
+    };
+    let id_ty = target.place.ignore_possibly_undefined()?;
     Some(if field.metadata.null {
         UnionType::from_elements(db, env, [id_ty, Type::none(db, env)])
     } else {
